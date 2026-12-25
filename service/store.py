@@ -147,7 +147,9 @@ class Store:
             return tribe
 
     def reserve(self, map_id, tribe, eos, token=None):
-        token = str(uuid.UUID(token)) if token is not None else str(uuid.uuid4())
+        # Store one canonical UUID, and echo the caller's ticket for its journal.
+        ticket = token if token is not None else str(uuid.uuid4())
+        token = str(uuid.UUID(ticket))
         with self.connect() as db, db.cursor() as cursor:
             roster = self._locked_roster(cursor, tribe)
             eos = account(eos)
@@ -155,7 +157,7 @@ class Store:
                            (map_id, tribe))
             row = cursor.fetchone()
             if row == (None, token):
-                return token
+                return ticket
             if row:
                 raise Conflict("map is already linked or awaiting review")
             if eos not in roster["members"]:
@@ -163,7 +165,7 @@ class Store:
             cursor.execute("INSERT INTO map_links(map_id,tribe_id,reservation) VALUES(%s,%s,%s)",
                            (map_id, tribe, token))
             db.commit()
-            return token
+            return ticket
 
     def release(self, map_id, tribe, token=None):
         if token is not None:
@@ -182,6 +184,11 @@ class Store:
 
     def bind(self, map_id, tribe, local_id, token=None):
         local_id = native_id(local_id)
+        if token is not None:
+            try:
+                token = str(uuid.UUID(token))
+            except ValueError as error:
+                raise Conflict("invalid map reservation") from error
         with self.connect() as db, db.cursor() as cursor:
             self._locked_roster(cursor, tribe)
             cursor.execute("SELECT local_id,reservation FROM map_links WHERE map_id=%s AND tribe_id=%s",

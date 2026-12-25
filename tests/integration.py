@@ -53,17 +53,22 @@ ticket = next(body["reservation"] for status, body in attempts if status == 200)
 assert api(extinction, "reserve", {"tribe": tribe, "account": member, "reservation": ticket}) == (
     200, {"reservation": ticket},
 )
+assert api(extinction, "reserve", {"tribe": tribe, "account": member, "reservation": ticket.upper()}) == (
+    200, {"reservation": ticket.upper()},
+)
 assert api(extinction, "release", {"tribe": tribe, "reservation": str(uuid4())})[0] == 409
 for _ in range(2):
     assert api(extinction, "release", {"tribe": tribe, "reservation": ticket})[0] == 200
 assert snapshot(extinction)["pending"] is False
-new_ticket = str(uuid4())
-assert api(extinction, "reserve", {"tribe": tribe, "account": member, "reservation": new_ticket})[0] == 200
+new_ticket = str(uuid4()).upper()
+assert api(extinction, "reserve", {"tribe": tribe, "account": member, "reservation": new_ticket}) == (
+    200, {"reservation": new_ticket},
+)
 assert api(extinction, "release", {"tribe": tribe, "reservation": ticket})[0] == 409
 ticket = new_ticket
 assert api(extinction, "bind", {"tribe": tribe, "local_id": 9999, "reservation": "bad"})[0] == 409
-for _ in range(2):
-    assert api(extinction, "bind", {"tribe": tribe, "local_id": 9999, "reservation": ticket})[0] == 200
+for spelling in (ticket, ticket.lower()):
+    assert api(extinction, "bind", {"tribe": tribe, "local_id": 9999, "reservation": spelling})[0] == 200
 assert api(extinction, "bind", {"tribe": tribe, "local_id": 9998})[0] == 409
 assert api(extinction, "release", {"tribe": tribe})[0] == 409
 second = store.seed(island, 8889, {"name": "Other tribe", "ranks": [], "members": {

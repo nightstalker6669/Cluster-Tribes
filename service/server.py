@@ -40,7 +40,7 @@ def main():
             self.wfile.write(body)
 
         def do_POST(self):
-            route = re.fullmatch(r"/v1/([a-z][a-z0-9_-]{0,47})/(snapshot|seed|reserve|bind|commit)", self.path)
+            route = re.fullmatch(r"/v1/([a-z][a-z0-9_-]{0,47})/(snapshot|seed|reserve|bind|commit|release|ownership)", self.path)
             if not route:
                 return self.reply(404, {"error": "unknown route"})
             map_id, action = route.groups()
@@ -54,17 +54,24 @@ def main():
                     raise ValueError("invalid request size")
                 payload = json.loads(self.rfile.read(size))
                 if action == "snapshot":
-                    result = {"tribes": store.snapshot(map_id)}
+                    result = {"protocol": 2, "tribes": store.snapshot(map_id)}
                 elif action == "seed":
-                    result = {"tribe": store.seed(map_id, payload["local_id"], payload["roster"])}
+                    result = {"tribe": store.seed(map_id, payload["local_id"], payload["roster"], payload.get("event"))}
                 elif action == "reserve":
-                    result = {"reservation": store.reserve(map_id, payload["tribe"], payload["account"])}
+                    result = {"reservation": store.reserve(map_id, payload["tribe"], payload["account"], payload.get("reservation"))}
                 elif action == "bind":
                     store.bind(map_id, payload["tribe"], payload["local_id"], payload.get("reservation"))
                     result = {}
+                elif action == "release":
+                    store.release(map_id, payload["tribe"], payload.get("reservation"))
+                    result = {}
+                elif action == "ownership":
+                    store.report_ownership(map_id, payload["tribe"], payload["local_id"], payload["settings"])
+                    result = {}
                 else:
                     result = {"revision": store.commit(map_id, payload["tribe"], payload["revision"],
-                                                       payload["roster"], payload["actor"], payload["event"])}
+                                                       payload["roster"], payload["actor"], payload["event"],
+                                                       payload.get("rebase", False), payload.get("local_id"))}
                 return self.reply(200, result)
             except (KeyError, ValueError, TypeError):
                 return self.reply(400, {"error": "invalid request data"})

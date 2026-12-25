@@ -5,6 +5,8 @@
 /config.json
 /service.json
 /seed.json
+roster-journal.json
+roster-journal.json.tmp
 /config/*.json
 !/config/*.example.json
 !/config/PluginInfo.json

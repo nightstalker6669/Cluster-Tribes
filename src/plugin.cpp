@@ -3,6 +3,8 @@
 #include "json.hpp"
 
 #include "transport.hpp"
+#include "journal.hpp"
+#include "roster_delta.hpp"
 #include <objbase.h>
 #include <algorithm>
 #include <chrono>
@@ -27,7 +29,9 @@ unsigned short service_port = 0;
 bool paused = true, healthy = false, applying = false;
 Json tribes = Json::array();
 std::set<int> conflicts;
-std::set<std::int64_t> pending;
+Journal journal;
+std::set<std::string> in_flight;
+std::map<int, Json> ownership_reports;
 std::set<std::string> sticky_warnings;
 
 struct Request {
@@ -82,6 +86,7 @@ bool ValidAccount(const std::string& eos)
 
 std::string Account(AShooterPlayerController* controller)
 {
+    if (!controller) return {};
     return AsaApi::IApiUtils::GetEOSIDFromController(controller).ToString();
 }
 
@@ -135,8 +140,9 @@ private:
 };
 
 struct Applying {
-    Applying() { applying = true; }
-    ~Applying() { applying = false; }
+    Applying() : previous(applying) { applying = true; }
+    ~Applying() { applying = previous; }
+    bool previous;
 };
 
 #define RANK_NUMBERS(X) X(RankGroupRank) X(InventoryRank) X(StructureActivationRank) \
@@ -261,64 +267,105 @@ Json ReadNative(FTribeData& data, const Json& prior = Json())
     return roster;
 }
 
-void Commit(const Json& tribe, Json roster, const std::string& actor)
+std::string JoinKey(std::int64_t id) { return "join:" + std::to_string(id); }
+std::string EditKey(int local) { return "edit:" + std::to_string(local); }
+
+bool HasJoin(std::int64_t id)
 {
-    const int local = tribe.at("local_id");
-    const std::int64_t id = tribe.at("id");
-    if (roster == tribe.at("roster")) return;
-    pending.insert(id);
-    Queue("commit", {{"tribe",id},{"revision",tribe.at("revision")},{"roster",std::move(roster)},
-                     {"actor",actor},{"event",EventId()}},
-        [local,id](int status, const Json&) {
-            pending.erase(id);
-            if (status != 200) {
-                healthy = status == 409;
-                conflicts.insert(local);
-                Log::GetLog()->warn("Local tribe {} requires review after a roster change (status {}).", local, status);
-            }
-            else healthy = false; // Wait for a fresh snapshot before allowing another edit.
-        });
+    const auto key = JoinKey(id);
+    return journal.Entries().contains(key) || in_flight.contains(key);
 }
 
-void PrepareDestination(std::int64_t id, const std::string& eos, const std::string& label,
-                        bool require_player)
+bool HasEdit(int local) { return journal.Entries().contains(EditKey(local)); }
+
+bool TemporaryFailure(int status)
 {
-    if (!pending.insert(id).second) return;
-    Queue("reserve", {{"tribe",id},{"account",eos}}, [id,eos,label,require_player](int status, const Json& result) {
-        if (status != 200) {
-            pending.erase(id);
-            Log::GetLog()->warn("Destination reservation for tribe {} returned {}.",id,status);
-            return;
-        }
-        if (require_player) {
-            auto* pc = Find(eos);
-            if (paused || !pc || !pc->GetPlayerCharacter() || !pc->GetShooterPlayerState() ||
-                pc->GetShooterPlayerState()->GetTribeId() != 0) {
-                pending.erase(id);
-                WarnOnce("A destination reservation needs review after a disconnect or membership change.");
-                return;
-            }
-        } else if (!paused) {
-            pending.erase(id);
-            WarnOnce("A manual destination reservation requires synchronization to remain paused.");
-            return;
-        }
-        Applying scope;
-        auto name = FString::FromStringUTF8(label);
-        const int local = AsaApi::GetApiUtils().GetShooterGameMode()->ForceCreateTribe(&name, 0);
-        if (local <= 0) {
-            pending.erase(id);
-            WarnOnce("Native tribe creation returned no ID. Reservation requires review.");
-            return;
-        }
-        Queue("bind", {{"tribe",id},{"local_id",local},{"reservation",result.at("reservation")}},
-            [id,local](int bound, const Json&) {
-                pending.erase(id);
-                healthy = false;
-                Log::GetLog()->info("Destination binding for cluster tribe {} to local tribe {} returned {}.",id,local,bound);
-                if (bound != 200) conflicts.insert(local);
+    return status == 0 || status == 408 || status == 429 || status >= 500;
+}
+
+void CompleteReservation(const std::string& key, Json entry)
+{
+    const auto& request = entry.at("data");
+    const auto id = request.at("tribe").get<std::int64_t>();
+    const auto* desired = ForAccount(request.at("account").get<std::string>());
+    const bool for_player = entry.at("for_player");
+    auto* mode = AsaApi::GetApiUtils().GetShooterGameMode();
+    auto* pc = for_player ? Find(request.at("account").get<std::string>()) : nullptr;
+    const bool can_create = mode && AsaApi::GetApiUtils().GetStatus() == AsaApi::ServerStatus::Ready &&
+                            desired && desired->at("id") == id &&
+                            (for_player ? (!paused && pc && pc->GetPlayerCharacter() && pc->GetShooterPlayerState() &&
+                                           pc->GetShooterPlayerState()->GetTribeId() == 0) : paused);
+    if (!can_create) {
+        entry["action"] = "release";
+        journal.Put(key, std::move(entry));
+        return;
+    }
+    // A crash from this point until we save the local ID requires explicit review.
+    entry["action"] = "creating";
+    journal.Put(key, entry);
+    Applying scope;
+    auto name = FString::FromStringUTF8(desired->at("roster").at("name").get<std::string>());
+    const int local = mode->ForceCreateTribe(&name, 0);
+    if (local <= 0) {
+        WarnOnce("Native tribe creation returned no ID. Review the reservation before retrying.");
+        return;
+    }
+    entry["action"] = "bind";
+    entry["data"]["local_id"] = local;
+    journal.Put(key, std::move(entry));
+}
+
+void PumpJournal()
+{
+    if (!healthy) return;
+    for (auto it = journal.Entries().begin(); it != journal.Entries().end(); ++it) {
+        const auto& entry = it.value();
+        const auto action = entry.at("action").get<std::string>();
+        if (action == "editing" || action == "creating" || entry.value("blocked", false)) continue;
+        const auto key = it.key();
+        if (!in_flight.insert(key).second) continue;
+        try {
+            Queue(action, entry.at("data"), [key](int status, const Json& result) {
+                in_flight.erase(key);
+                if (TemporaryFailure(status)) {
+                    healthy = false;
+                    return;
+                }
+                auto work = journal.Entries().at(key);
+                const auto action = work.at("action").get<std::string>();
+                if (status == 200 && action == "reserve") {
+                    if (result.value("reservation", std::string{}) != work.at("data").at("reservation")) {
+                        work["blocked"] = true;
+                        journal.Put(key, std::move(work));
+                        WarnOnce("Roster service returned a different reservation ticket. Review before creating a local tribe.");
+                        return;
+                    }
+                    CompleteReservation(key, std::move(work));
+                    return;
+                }
+                if (status == 200) {
+                    journal.Erase(key);
+                    healthy = false; // Wait for the shared snapshot before reconciling.
+                    if (action == "bind" || action == "release")
+                        Log::GetLog()->info("Tribe {} request {} completed.", key, action);
+                    return;
+                }
+                work["blocked"] = true;
+                journal.Put(key, std::move(work));
+                Log::GetLog()->warn("Tribe {} request {} requires review (status {}).", key, action, status);
             });
-    });
+        } catch (...) {
+            in_flight.erase(key);
+            throw;
+        }
+    }
+}
+
+void PrepareDestination(std::int64_t id, const std::string& eos, bool require_player)
+{
+    if (HasJoin(id)) return;
+    journal.Put(JoinKey(id), {{"action","reserve"},{"for_player",require_player},
+                             {"data",{{"tribe",id},{"account",eos},{"reservation",EventId()}}}});
 }
 
 void ApplyPlayer(AShooterPlayerController* pc)
@@ -328,7 +375,7 @@ void ApplyPlayer(AShooterPlayerController* pc)
     const auto eos = Account(pc);
     if (!ps || !ValidAccount(eos)) return;
     const auto current = ps->GetTribeId();
-    if (conflicts.contains(current)) return;
+    if (conflicts.contains(current) || HasEdit(current)) return;
     auto* desired = ForAccount(eos);
     auto* mode = AsaApi::GetApiUtils().GetShooterGameMode();
     if (!mode) return;
@@ -339,7 +386,7 @@ void ApplyPlayer(AShooterPlayerController* pc)
         return;
     }
     const std::int64_t id = desired->at("id");
-    if (pending.contains(id)) return;
+    if (HasJoin(id)) return;
     const auto& roster = desired->at("roster");
     if (roster.at("members").at(eos).at("survivor") != player) {
         WarnOnce("Authenticated account has a different survivor ID; local membership requires review.");
@@ -347,7 +394,7 @@ void ApplyPlayer(AShooterPlayerController* pc)
     }
     if (desired->at("local_id").is_null()) {
         if (current != 0 || desired->at("pending").get<bool>()) return;
-        PrepareDestination(id, eos, roster.at("name").get<std::string>(), true);
+        PrepareDestination(id, eos, true);
         return;
     }
     const int local = desired->at("local_id");
@@ -355,7 +402,7 @@ void ApplyPlayer(AShooterPlayerController* pc)
         WarnOnce("A player already belongs to a different local tribe; leaving local membership in place.");
         return;
     }
-    if (conflicts.contains(local)) return;
+    if (conflicts.contains(local) || HasEdit(local)) return;
     NativeStruct<FTribeData> native;
     auto* t = native.get();
     if (!mode->GetOrLoadTribeData(local,t,ETribeDataExclude::TribeNone)) {
@@ -410,16 +457,33 @@ void ApplyPlayer(AShooterPlayerController* pc)
     if (changed) mode->UpdateTribeData(native.PassByValue());
 }
 
+void ReportOwnership(const Json& tribe, int local, FTribeData& native)
+{
+    const auto& government = native.TribeGovernmentField();
+    Json settings{{"dino_ownership",government.TribeGovern_DinoOwnership},
+                  {"dino_taming",government.TribeGovern_DinoTaming},
+                  {"structure_ownership",government.TribeGovern_StructureOwnership},
+                  {"dino_unclaim_admin_only",government.TribeGovern_DinoUnclaimAdminOnly}};
+    if (const auto it = ownership_reports.find(local); it != ownership_reports.end() && it->second == settings) return;
+    ownership_reports[local] = settings;
+    Queue("ownership", {{"tribe",tribe.at("id")},{"local_id",local},{"settings",settings}},
+          [local,settings](int status, const Json&) {
+              if (status != 200 && ownership_reports.contains(local) && ownership_reports.at(local) == settings)
+                  ownership_reports.erase(local);
+          });
+}
+
 void ReconcileOfflineRemovals()
 {
     auto* mode = AsaApi::GetApiUtils().GetShooterGameMode();
     if (!mode) return;
     for (const auto& tribe : tribes) {
-        if (tribe.at("local_id").is_null() || pending.contains(tribe.at("id").get<std::int64_t>())) continue;
+        if (tribe.at("local_id").is_null() || HasJoin(tribe.at("id"))) continue;
         const auto local = tribe.at("local_id").get<int>();
-        if (conflicts.contains(local)) continue;
+        if (conflicts.contains(local) || HasEdit(local)) continue;
         NativeStruct<FTribeData> native;
         if (!mode->GetOrLoadTribeData(local,native.get(),ETribeDataExclude::TribeLog)) continue;
+        ReportOwnership(tribe, local, *native.get());
         std::set<unsigned int> members;
         for (const auto& player : tribe.at("roster").at("members"))
             members.insert(player.at("survivor").get<unsigned int>());
@@ -435,7 +499,7 @@ void ReconcileOfflineRemovals()
                 removals.push_back(sid);
             }
         }
-        if (conflicts.contains(local)) continue;
+        if (conflicts.contains(local) || HasEdit(local)) continue;
         Applying scope;
         for (const auto sid : removals) mode->RemovePlayerFromTribe(local,sid,false);
     }
@@ -460,10 +524,20 @@ void Tick(float)
         fetch_pending = true;
         Queue("snapshot",Json::object(),[](int status, const Json& body) {
             fetch_pending = false;
-            healthy = status == 200;
-            if (healthy) tribes = body.at("tribes");
+            healthy = status == 200 && body.value("protocol", 0) == 2;
+            if (status == 200 && !healthy) WarnOnce("Upgrade the roster service before using this Cluster Tribes build.");
+            if (healthy) {
+                tribes = body.at("tribes");
+                for (const auto& tribe : tribes) {
+                    auto mismatches = tribe.value("ownership_mismatches", Json::array());
+                    if (!mismatches.empty()) WarnOnce("Tribe ownership settings differ for shared tribe " +
+                        tribe.at("id").dump() + " on maps " + mismatches.dump() + ".");
+                }
+            }
         });
     }
+    try { PumpJournal(); }
+    catch (const std::exception& err) { WarnOnce(std::string("Tribe journal dispatch: ") + err.what()); }
     if (paused || !healthy || AsaApi::GetApiUtils().GetStatus() != AsaApi::ServerStatus::Ready) return;
     auto* world = AsaApi::GetApiUtils().GetWorld();
     if (!world) return;
@@ -475,32 +549,45 @@ void Tick(float)
     }
 }
 
-bool CanEdit(AShooterPlayerState* state)
+Json ReadLocal(int local, const Json& prior)
 {
-    if (applying) return true;
-    const auto* t = ByLocal(state->GetTribeId());
-    return healthy && (!t || (!paused && !pending.contains(t->at("id").get<std::int64_t>())
-                  && !conflicts.contains(state->GetTribeId())));
+    NativeStruct<FTribeData> native;
+    auto* mode = AsaApi::GetApiUtils().GetShooterGameMode();
+    if (!mode || !mode->GetOrLoadTribeData(local, native.get(), ETribeDataExclude::TribeNone))
+        throw std::runtime_error("linked tribe data unavailable");
+    return ReadNative(*native.get(), prior);
 }
 
-void Propagate(int local, const std::string& actor)
+void Edit(int local, const std::string& actor, const std::function<void()>& original)
 {
     const auto* current = ByLocal(local);
-    if (!current || applying || !healthy || paused || conflicts.contains(local)) return;
+    if (applying) { original(); return; }
+    if (HasEdit(local) || conflicts.contains(local) || (current && (!healthy || paused || HasJoin(current->at("id"))))) return;
+    if (!current) { original(); return; }
+    if (!ValidAccount(actor) || !current->at("roster").at("members").contains(actor)) return;
+    const auto key = EditKey(local);
     try {
-        NativeStruct<FTribeData> native;
-        auto* mode = AsaApi::GetApiUtils().GetShooterGameMode();
-        if (mode->GetOrLoadTribeData(local,native.get(),ETribeDataExclude::TribeNone)) {
-            auto roster = ReadNative(*native.get(),current->at("roster"));
-            // A destination's local list can be sparse. Leave/kick is handled from an explicit member ID.
-            for (auto it = current->at("roster").at("members").begin(); it != current->at("roster").at("members").end(); ++it) {
-                if (!roster["members"].contains(it.key())) roster["members"][it.key()] = it.value();
-            }
-            Commit(*current,std::move(roster),actor);
+        const auto& base = current->at("roster");
+        const auto before = ReadLocal(local, base);
+        Json work{{"action","editing"},{"before",before},{"base",base},{"data",{{"tribe",current->at("id")},{"local_id",local},
+                   {"revision",current->at("revision")},{"event",EventId()},{"actor",actor},{"rebase",true}}}};
+        journal.Put(key, work);
+        {
+            Applying internal;
+            original();
         }
+        auto proposed = NativeDelta(base, before, ReadLocal(local, base));
+        if (proposed == base) {
+            journal.Erase(key);
+            return;
+        }
+        work["action"] = "commit";
+        work["data"]["roster"] = std::move(proposed);
+        work.erase("before");
+        work.erase("base");
+        journal.Put(key, std::move(work));
     } catch (const std::exception& err) {
-        conflicts.insert(local);
-        WarnOnce(std::string("Native tribe edit needs review: ") + err.what());
+        Log::GetLog()->warn("Local tribe {} edit requires review: {}", local, err.what());
     }
 }
 
@@ -509,54 +596,79 @@ std::string Actor(AShooterPlayerState* state)
     return Account(static_cast<AShooterPlayerController*>(state->GetPlayerController()));
 }
 
-#define EDIT_HOOK(symbol, parameter, argument, key) \
+bool MayManage(AShooterPlayerState* state, const std::string& actor, bool owner_only)
+{
+    const auto* tribe = ByLocal(state->GetTribeId());
+    if (applying || !tribe) return true;
+    const auto& members = tribe->at("roster").at("members");
+    return members.contains(actor) && (members.at(actor).at("role") == "owner" ||
+                                       (!owner_only && members.at(actor).at("role") == "admin"));
+}
+
+#define EDIT_HOOK(symbol, parameter) \
     DECLARE_HOOK(symbol, void, AShooterPlayerState*, parameter); \
     void Hook_##symbol(AShooterPlayerState* self, parameter value) { \
-        if (!CanEdit(self)) return; const int local = self->GetTribeId(); \
-        symbol##_original(self, argument); \
-        if (!applying) Propagate(local,Actor(self)); \
+        const auto actor = Actor(self); \
+        if (MayManage(self, actor, true)) Edit(self->GetTribeId(), actor, [&] { symbol##_original(self, value); }); \
     }
-EDIT_HOOK(TribeRename, const FString*, value, rename)
-EDIT_HOOK(TribePromote, int, value, promote)
-EDIT_HOOK(TribeDemote, int, value, demote)
-EDIT_HOOK(TribeOwner, int, value, owner)
-EDIT_HOOK(TribeAddRank, const FString&, value, addrank)
-EDIT_HOOK(TribeRemoveRank, int, value, removerank)
+EDIT_HOOK(TribeRename, const FString*)
+EDIT_HOOK(TribePromote, int)
+EDIT_HOOK(TribeDemote, int)
+EDIT_HOOK(TribeOwner, int)
+EDIT_HOOK(TribeAddRank, const FString&)
+EDIT_HOOK(TribeRemoveRank, int)
 #undef EDIT_HOOK
 
-#define RANK_HOOK(symbol, parameter) \
-    DECLARE_HOOK(symbol, void, AShooterPlayerState*, int, parameter); \
-    void Hook_##symbol(AShooterPlayerState* self, int index, parameter value) { \
-        if (!CanEdit(self)) return; const int local = self->GetTribeId(); \
-        symbol##_original(self,index,value); \
-        if (!applying) Propagate(local,Actor(self)); \
+DECLARE_HOOK(TribeRankSettings, void, AShooterPlayerState*, int, FTribeRankGroup*);
+void Hook_TribeRankSettings(AShooterPlayerState* self, int index, FTribeRankGroup* value)
+{
+    bool passed_to_native = false;
+    const auto actor = Actor(self);
+    if (MayManage(self, actor, true)) Edit(self->GetTribeId(), actor, [&] {
+        passed_to_native = true;
+        TribeRankSettings_original(self,index,value);
+    });
+    // The by-value native call owns the argument contents. Match its cleanup if we reject the edit.
+    if (!passed_to_native && value) FTribeRankGroup::StaticStruct()->DestroyStruct(value, 1);
+}
+
+DECLARE_HOOK(TribeMemberRank, void, AShooterPlayerState*, int, int);
+void Hook_TribeMemberRank(AShooterPlayerState* self, int index, int value)
+{
+    const auto actor = Actor(self);
+    if (!MayManage(self, actor, false)) return;
+    const auto* tribe = ByLocal(self->GetTribeId());
+    if (!applying && tribe && !MayManage(self, actor, true)) {
+        const auto& ids = self->MyTribeDataField().MembersPlayerDataIDField();
+        if (!ids.IsValidIndex(index)) return;
+        bool regular = false;
+        for (const auto& member : tribe->at("roster").at("members")) {
+            if (member.at("survivor") == ids[index]) regular = member.at("role") == "member";
+        }
+        if (!regular) return;
     }
-RANK_HOOK(TribeRankSettings, FTribeRankGroup*)
-RANK_HOOK(TribeMemberRank, int)
-#undef RANK_HOOK
+    Edit(self->GetTribeId(), actor, [&] { TribeMemberRank_original(self,index,value); });
+}
 
 void Remove(AShooterPlayerState* self, int index, const std::function<void()>& original)
 {
-    if (applying || !ByLocal(self->GetTribeId())) { original(); return; }
-    if (!CanEdit(self)) return;
-    const int local = self->GetTribeId();
+    const auto* tribe = ByLocal(self->GetTribeId());
+    if (applying || !tribe) { original(); return; }
     const auto actor = Actor(self);
-    const auto& ids = self->MyTribeDataField().MembersPlayerDataIDField();
-    const auto* tribe = ByLocal(local);
-    auto roster = tribe->at("roster");
     std::string victim = actor;
     if (index >= 0) {
+        const auto& ids = self->MyTribeDataField().MembersPlayerDataIDField();
         if (!ids.IsValidIndex(index)) return;
-        victim = AccountFor(ids[index]);
+        const auto sid = ids[index];
+        for (auto it = tribe->at("roster").at("members").begin(); it != tribe->at("roster").at("members").end(); ++it) {
+            if (it.value().at("survivor") == sid) { victim = it.key(); break; }
+        }
+        if (victim == actor) return;
     }
-    if (!ValidAccount(victim) || !roster["members"].contains(victim) ||
-        roster["members"][victim]["role"] == "owner") return;
-    original();
-    NativeStruct<FTribeData> after;
-    if (!AsaApi::GetApiUtils().GetShooterGameMode()->GetOrLoadTribeData(local,after.get(),ETribeDataExclude::TribeNone)
-        || after.get()->MembersPlayerDataIDField().Contains(roster["members"][victim]["survivor"].get<unsigned int>())) return;
-    roster["members"].erase(victim);
-    Commit(*tribe,std::move(roster),actor);
+    const auto& members = tribe->at("roster").at("members");
+    if (!members.contains(victim) || members.at(victim).at("role") == "owner") return;
+    if (index >= 0 && !MayManage(self, actor, members.at(victim).at("role") != "member")) return;
+    Edit(self->GetTribeId(), actor, original);
 }
 
 DECLARE_HOOK(TribeLeave, void, AShooterPlayerState*);
@@ -581,12 +693,12 @@ bool Hook_TribeInvite(AShooterPlayerState* self, const FTribeData* tribe, bool m
         return TribeInvite_original(self,tribe,merge,force,invite,inviter);
     }
     if (paused || !healthy || !invite || merge || self->GetTribeId()!=0 || !inviter || ForAccount(Actor(self))
-        || pending.contains(linked->at("id").get<std::int64_t>()) || conflicts.contains(linked->at("local_id"))) return false;
+        || HasJoin(linked->at("id")) || HasEdit(linked->at("local_id")) || conflicts.contains(linked->at("local_id"))) return false;
     auto actor = Account(static_cast<AShooterPlayerController*>(inviter));
     const auto& members = linked->at("roster").at("members");
     if (!members.contains(actor) || members.at(actor).at("role")=="member") return false;
-    const bool joined = TribeInvite_original(self,tribe,merge,force,invite,inviter);
-    if (joined) Propagate(linked->at("local_id"),actor);
+    bool joined = false;
+    Edit(linked->at("local_id"), actor, [&] { joined = TribeInvite_original(self,tribe,merge,force,invite,inviter); });
     return joined;
 }
 
@@ -600,10 +712,8 @@ void Hook_TribeNew(AShooterPlayerState* self, FString* name, FTribeGovernment* g
     if (local <= 0) return;
     try {
         auto roster = ReadNative(self->MyTribeDataField());
-        Queue("seed",{{"local_id",local},{"roster",roster}},[local](int code,const Json&) {
-            healthy = false;
-            if (code != 200) conflicts.insert(local);
-        });
+        journal.Put(EditKey(local), {{"action","seed"},{"data",{{"local_id",local},
+                    {"roster",std::move(roster)},{"event",EventId()}}}});
     } catch (const std::exception&) { conflicts.insert(local); }
 }
 
@@ -611,7 +721,8 @@ void Status(AShooterPlayerController* pc, FString*, int, int)
 {
     const auto* t = ForAccount(Account(pc));
     const auto info = t ? t->at("roster").at("name").get<std::string>() : std::string("no cluster tribe");
-    auto msg = FString::FromStringUTF8(info + (paused ? " (paused)" : healthy ? " (online)" : " (database unavailable)"));
+    auto msg = FString::FromStringUTF8(info + (paused ? " (paused)" : healthy ? " (online)" : " (database unavailable)") +
+        (t && !t->value("ownership_mismatches", Json::array()).empty() ? " - ownership settings differ across maps" : ""));
     AsaApi::GetApiUtils().SendChatMessage(pc,L"Cluster Tribes",L"{}",*msg);
 }
 
@@ -621,19 +732,92 @@ void Admin(RCONClientConnection* client, RCONPacket* packet, UWorld*)
     std::string invocation, operation;
     args >> invocation >> operation;
     std::string response;
+    try {
     if (operation == "pause") { paused = true; response = "Paused."; }
     else if (operation == "resume") { paused = false; response = "Resumed."; }
-    else if (operation == "retry") {
+    else if (operation == "retry" || operation == "discard" || operation == "recoveredit") {
         int local=0;
-        if (!(args >> local) || local<=0) response = "Usage: ClusterTribes.Admin retry <local tribe ID>";
-        else { conflicts.erase(local); sticky_warnings.clear(); response = "Conflict cleared for recheck."; }
+        if (!(args >> local) || local<=0) response = "Supply a local tribe ID.";
+        else {
+            const auto key = EditKey(local);
+            const auto& entries = journal.Entries();
+            if (in_flight.contains(key)) response = "The edit is still in flight.";
+            else if ((operation == "discard" || operation == "recoveredit") && !paused)
+                response = "Pause synchronization and review the local edit first.";
+            else if (operation == "recoveredit") {
+                if (!entries.contains(key) || entries.at(key).at("action") != "editing")
+                    response = "No edit was interrupted during a native call for this tribe.";
+                else {
+                    auto work = entries.at(key);
+                    const auto& base = work.at("base");
+                    const auto* linked = ByLocal(local);
+                    if (!healthy || !linked || linked->at("id") != work.at("data").at("tribe"))
+                        response = "Verify the shared map binding before recovering this edit.";
+                    else {
+                        auto proposed = NativeDelta(base, work.at("before"), ReadLocal(local, base));
+                        if (proposed == base) {
+                            journal.Erase(key);
+                            response = "The local tribe shows no pending change.";
+                        } else {
+                            work["action"] = "commit";
+                            work["data"]["roster"] = std::move(proposed);
+                            work.erase("before");
+                            work.erase("base");
+                            journal.Put(key, std::move(work));
+                            response = "Recovered local edit queued for review by the roster service.";
+                        }
+                    }
+                }
+            }
+            else if (operation == "discard") {
+                journal.Erase(key);
+                conflicts.erase(local);
+                healthy = false;
+                response = "Local journal entry discarded. The shared roster will be reapplied.";
+            } else if (entries.contains(key) && entries.at(key).at("action") == "editing") {
+                response = "Edit interrupted during the native call. Review the local tribe, then use recoveredit or discard while paused.";
+            } else if (entries.contains(key)) {
+                auto work = entries.at(key);
+                work.erase("blocked");
+                journal.Put(key, std::move(work));
+                response = "Saved edit queued for retry.";
+            } else {
+                conflicts.erase(local);
+                sticky_warnings.clear();
+                response = "Conflict cleared for recheck.";
+            }
+        }
+    } else if (operation == "retryjoin" || operation == "release") {
+        std::int64_t id=0;
+        if (!(args >> id) || id<=0) response = "Supply a shared tribe ID.";
+        else {
+            const auto key = JoinKey(id);
+            const auto& entries = journal.Entries();
+            if (in_flight.contains(key)) response = "The reservation request is still in flight.";
+            else if (operation == "retryjoin") {
+                if (!entries.contains(key) || entries.at(key).at("action") == "creating")
+                    response = "Review the map, then link an existing tribe or release an unused reservation.";
+                else {
+                    auto work = entries.at(key);
+                    work.erase("blocked");
+                    journal.Put(key, std::move(work));
+                    response = "Saved join request queued for retry.";
+                }
+            } else if (!paused || !healthy) response = "Release requires paused synchronization and a connected roster service.";
+            else if (entries.contains(key) && entries.at(key).at("action") == "bind")
+                response = "A native tribe ID is saved. Use retryjoin or link that local tribe.";
+            else {
+                journal.Put(key, {{"action","release"},{"data",{{"tribe",id}}}});
+                response = "Release requested. Check status before resuming synchronization.";
+            }
+        }
     } else if (operation == "prepare") {
         std::int64_t id=0;
         if (!paused || !healthy) response="Preparation requires paused synchronization and a connected database.";
         else if (!(args >> id) || id<=0) response="Usage: ClusterTribes.Admin prepare <shared ID>";
         else {
             const auto tribe = std::find_if(tribes.begin(), tribes.end(), [id](const Json& t) { return t.at("id")==id; });
-            if (tribe==tribes.end() || !tribe->at("local_id").is_null() || tribe->at("pending").get<bool>()) {
+            if (tribe==tribes.end() || !tribe->at("local_id").is_null() || tribe->at("pending").get<bool>() || HasJoin(id)) {
                 response="Shared tribe has a local binding, a pending reservation, or does not exist.";
             } else {
                 const auto& roster=tribe->at("roster");
@@ -642,7 +826,7 @@ void Admin(RCONClientConnection* client, RCONPacket* packet, UWorld*)
                 while (owner!=members.end() && owner.value().at("role")!="owner") ++owner;
                 if (owner==members.end()) response="Shared tribe has no owner.";
                 else {
-                    PrepareDestination(id, owner.key(), roster.at("name").get<std::string>(), false);
+                    PrepareDestination(id, owner.key(), false);
                     response="Destination preparation submitted.";
                 }
             }
@@ -661,10 +845,16 @@ void Admin(RCONClientConnection* client, RCONPacket* packet, UWorld*)
                     +". Local member count: "+std::to_string(native.get()->MembersPlayerDataIDField().Num())+".";
             } else if (!paused) response = "Pause synchronization before explicitly linking an existing tribe.";
             else {
-                Queue("bind",{{"tribe",cluster},{"local_id",local}},[local](int code,const Json&) {
-                    Log::GetLog()->info("Explicit link for local tribe {} returned {}.",local,code);
-                });
-                response = "Link submitted. Check the plugin log for the result.";
+                const auto key = JoinKey(cluster);
+                const auto& entries = journal.Entries();
+                if (in_flight.contains(key)) response = "A join request is in flight.";
+                else if (entries.contains(key) && entries.at(key).at("action") == "bind" &&
+                         entries.at(key).at("data").at("local_id") != local)
+                    response = "This reservation already recorded a different native tribe ID.";
+                else {
+                    journal.Put(key, {{"action","bind"},{"data",{{"tribe",cluster},{"local_id",local}}}});
+                    response = "Link queued. Check the plugin log or status for the result.";
+                }
             }
         }
     } else {
@@ -674,7 +864,16 @@ void Admin(RCONClientConnection* client, RCONPacket* packet, UWorld*)
         for (const auto& tribe : tribes) {
             response += "; tribe " + tribe.at("id").dump() + " revision " + tribe.at("revision").dump()
                 + " local " + tribe.at("local_id").dump();
+            const auto mismatches = tribe.value("ownership_mismatches", Json::array());
+            if (!mismatches.empty()) response += " ownership differs on " + mismatches.dump();
         }
+        for (auto it = journal.Entries().begin(); it != journal.Entries().end(); ++it)
+            response += "; " + it.key() + " " + it.value().at("action").get<std::string>() +
+                        (it.value().value("blocked",false) ? " (review)" : "");
+    }
+    } catch (const std::exception& err) {
+        Log::GetLog()->warn("Cluster Tribes admin command failed: {}", err.what());
+        response = "Admin request failed. Check the plugin log.";
     }
     auto msg=FString::FromStringUTF8(response);
     client->SendMessageW(packet->Id,0,&msg);
@@ -710,6 +909,7 @@ extern "C" __declspec(dllexport) void Plugin_Init()
         if (map_id.empty() || map_id.size()>48 || map_id.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_-")!=std::string::npos ||
             token.size()<32 || token.find_first_not_of("0123456789abcdef")!=std::string::npos || service_port==0)
             throw std::runtime_error("invalid loopback service settings");
+        journal.Open(std::filesystem::path(path).parent_path() / "roster-journal.json");
         bool hooked = true;
 #define SET(symbol,key) hooked = AsaApi::GetHooks().SetHook(key,Hook_##symbol,&symbol##_original) && hooked;
         HOOKS(SET)
@@ -750,5 +950,9 @@ extern "C" __declspec(dllexport) void Plugin_Unload()
     io_ready.notify_one();
     if (worker.joinable()) worker.join();
     results.clear();
+    in_flight.clear();
+    ownership_reports.clear();
+    fetch_pending=false;
+    healthy=false;
     initialized=false;
 }

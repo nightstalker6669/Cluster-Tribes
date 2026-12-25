@@ -1,0 +1,7 @@
+{
+  "FullName": "Cluster Tribes",
+  "Description": "Shared cross-map rosters with native local tribe ownership",
+  "Version": 0.1,
+  "MinApiVersion": 2.11,
+  "Dependencies": []
+}

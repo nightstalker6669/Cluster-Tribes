@@ -1,0 +1,12 @@
+/build/
+/dist/
+/.venv/
+/TEST-REPORT.md
+/config.json
+/service.json
+/seed.json
+/config/*.json
+!/config/*.example.json
+!/config/PluginInfo.json
+__pycache__/
+*.py[cod]

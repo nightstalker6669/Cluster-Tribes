@@ -1,0 +1,14 @@
+{
+  "port": 18958,
+  "tokens": {
+    "island": "replace-with-a-random-hex-token",
+    "extinction": "replace-with-a-different-random-hex-token"
+  },
+  "database": {
+    "host": "127.0.0.1",
+    "port": 3306,
+    "user": "ark_tribe_sync_test",
+    "password": "replace-with-a-private-password",
+    "database": "ark_tribe_sync_test"
+  }
+}
